@@ -132,15 +132,63 @@ def _hybrid_rank(
     return results
 
 
-def build_where_filter(wing: str = None, room: str = None) -> dict:
-    """Build ChromaDB where filter for wing/room filtering."""
-    if wing and room:
-        return {"$and": [{"wing": wing}, {"room": room}]}
-    elif wing:
-        return {"wing": wing}
-    elif room:
-        return {"room": room}
-    return {}
+_TAG_KEY_PREFIX = "tag."
+
+
+def _build_tag_conditions(tag_filter: dict) -> list:
+    """Translate a ``tag_filter`` dict into ChromaDB where-condition fragments.
+
+    Tags are stored as flat ``tag.<key>`` metadata fields (see
+    ``_decode_tag_metadata`` in mcp_server.py — the dnp migration of bzp's
+    tag primitive) so we can express equality / ``$in`` / ``$nin`` natively
+    without JSON traversal.
+
+    Accepted shapes:
+      * ``{"key": "value"}``                    → equality
+      * ``{"key": {"$eq": "value"}}``           → equality (explicit)
+      * ``{"key": {"$ne": "value"}}``           → not-equal
+      * ``{"key": {"$in":  ["a", "b"]}}``       → value in set
+      * ``{"key": {"$nin": ["a", "b"]}}``       → value not in set
+
+    Returns one condition fragment per key — caller AND-composes with
+    wing/room conditions.
+    """
+    conditions: list = []
+    if not tag_filter:
+        return conditions
+    for key, spec in tag_filter.items():
+        flat = f"{_TAG_KEY_PREFIX}{key}"
+        if isinstance(spec, dict):
+            # Pass the operator dict through unchanged; ChromaDB validates
+            # the supported set ($eq, $ne, $in, $nin, …).
+            conditions.append({flat: spec})
+        else:
+            conditions.append({flat: spec})
+    return conditions
+
+
+def build_where_filter(
+    wing: str = None,
+    room: str = None,
+    tag_filter: dict = None,
+) -> dict:
+    """Build ChromaDB where filter for wing / room / tag filtering.
+
+    All conditions AND-compose. Empty input returns an empty dict so the
+    caller can avoid passing a where clause at all when nothing is set.
+    """
+    conditions: list = []
+    if wing:
+        conditions.append({"wing": wing})
+    if room:
+        conditions.append({"room": room})
+    conditions.extend(_build_tag_conditions(tag_filter))
+
+    if not conditions:
+        return {}
+    if len(conditions) == 1:
+        return conditions[0]
+    return {"$and": conditions}
 
 
 def _extract_drawer_ids_from_closet(closet_doc: str) -> list:
@@ -293,6 +341,7 @@ def search_memories(
     room: str = None,
     n_results: int = 5,
     max_distance: float = 0.0,
+    tag_filter: dict = None,
 ) -> dict:
     """Programmatic search — returns a dict instead of printing.
 
@@ -308,6 +357,11 @@ def search_memories(
             cosine distance (hnsw:space=cosine) — 0 = identical, 2 = opposite.
             Results with distance > this value are filtered out. A value of
             0.0 disables filtering. Typical useful range: 0.3–1.0.
+        tag_filter: Optional drawer-tag filter, e.g.
+            ``{"regression_status": "claimed"}`` for equality or
+            ``{"regression_status": {"$nin": ["claimed", "released"]}}``
+            for negative-set match. Composes AND-wise with wing/room.
+            See ``build_where_filter`` for the full operator set.
     """
     try:
         drawers_col = get_collection(palace_path, create=False)
@@ -318,7 +372,7 @@ def search_memories(
             "hint": "Run: mempalace init <dir> && mempalace mine <dir>",
         }
 
-    where = build_where_filter(wing, room)
+    where = build_where_filter(wing, room, tag_filter=tag_filter)
 
     # Hybrid retrieval: always query drawers directly (the floor), then use
     # closet hits to boost rankings. Closets are a ranking SIGNAL, never a

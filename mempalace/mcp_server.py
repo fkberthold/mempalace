@@ -393,6 +393,70 @@ def tool_get_taxonomy():
     return result
 
 
+def _validate_tag_filter(tag_filter):
+    """Sanitize a user-supplied ``tag_filter`` dict.
+
+    Returns the validated dict or raises ValueError. Accepts None / empty
+    dict (passthrough as no-op). Each key must pass ``sanitize_name``;
+    each value is either a string (equality) or a dict whose only keys
+    are recognised ChromaDB operators ($eq, $ne, $in, $nin) with string
+    or list-of-string values.
+    """
+    if tag_filter is None:
+        return None
+    if not isinstance(tag_filter, dict):
+        raise ValueError("tag_filter must be a dict mapping tag keys to values")
+    if not tag_filter:
+        return None
+
+    allowed_ops = {"$eq", "$ne", "$in", "$nin"}
+    cleaned: dict = {}
+    for key, spec in tag_filter.items():
+        if not isinstance(key, str):
+            raise ValueError("tag_filter keys must be strings")
+        clean_key = sanitize_name(key, "tag_filter key")
+
+        if isinstance(spec, str):
+            sanitize_kg_value(spec, "tag_filter value")
+            cleaned[clean_key] = spec
+        elif isinstance(spec, dict):
+            if not spec:
+                raise ValueError(
+                    f"tag_filter[{clean_key!r}] operator dict cannot be empty"
+                )
+            unknown = set(spec.keys()) - allowed_ops
+            if unknown:
+                raise ValueError(
+                    f"tag_filter[{clean_key!r}] uses unsupported operator(s): "
+                    f"{sorted(unknown)}; allowed: {sorted(allowed_ops)}"
+                )
+            cleaned_spec: dict = {}
+            for op, val in spec.items():
+                if op in {"$in", "$nin"}:
+                    if not isinstance(val, list) or not all(
+                        isinstance(x, str) for x in val
+                    ):
+                        raise ValueError(
+                            f"tag_filter[{clean_key!r}][{op}] must be a list of strings"
+                        )
+                    for x in val:
+                        sanitize_kg_value(x, f"tag_filter[{clean_key}][{op}] value")
+                    cleaned_spec[op] = list(val)
+                else:  # $eq / $ne
+                    if not isinstance(val, str):
+                        raise ValueError(
+                            f"tag_filter[{clean_key!r}][{op}] must be a string"
+                        )
+                    sanitize_kg_value(val, f"tag_filter[{clean_key}][{op}] value")
+                    cleaned_spec[op] = val
+            cleaned[clean_key] = cleaned_spec
+        else:
+            raise ValueError(
+                f"tag_filter[{clean_key!r}] must be a string or operator dict"
+            )
+    return cleaned
+
+
 def tool_search(
     query: str,
     limit: int = 5,
@@ -401,11 +465,16 @@ def tool_search(
     max_distance: float = 1.5,
     min_similarity: float = None,
     context: str = None,
+    tag_filter: dict = None,
 ):
     limit = max(1, min(limit, _MAX_RESULTS))
     try:
         wing = _sanitize_optional_name(wing, "wing")
         room = _sanitize_optional_name(room, "room")
+    except ValueError as e:
+        return {"error": str(e)}
+    try:
+        tag_filter = _validate_tag_filter(tag_filter)
     except ValueError as e:
         return {"error": str(e)}
     # Backwards compat: accept old name
@@ -421,6 +490,7 @@ def tool_search(
         room=room,
         n_results=limit,
         max_distance=dist,
+        tag_filter=tag_filter,
     )
     # Attach sanitizer metadata for transparency
     if sanitized["was_sanitized"]:
@@ -663,24 +733,65 @@ def tool_delete_drawer(drawer_id: str):
         return {"success": False, "error": str(e)}
 
 
-def _decode_tag_metadata(meta: dict) -> dict:
-    """Return a copy of ``meta`` with ``tags`` / ``tag_audit`` decoded from JSON.
+_TAG_KEY_PREFIX = "tag."
 
-    ChromaDB metadata values are restricted to primitives, so structured
-    drawer tags (set by ``tool_tag_drawer``) are stored as JSON-encoded
-    strings. This helper restores the native dict / list shape for callers
-    that read drawers back. Missing or malformed values are simply omitted
-    rather than raising — never break a drawer fetch over tag rendering.
+
+def _decode_tag_metadata(meta: dict) -> dict:
+    """Return a copy of ``meta`` with structured tag fields surfaced.
+
+    Tag storage shape (post-dnp): drawer tags are persisted as flat
+    ``tag.<key>`` top-level metadata fields so ChromaDB's native ``where``
+    filter can match equality / ``$nin`` / ``$in`` natively (no JSON
+    traversal). This helper:
+
+    * collects every ``tag.<key>`` entry into a synthetic ``tags`` dict,
+      then strips the flat keys from the surface metadata (callers speak
+      the ``tags`` dict — the flat keys are internal storage).
+    * decodes ``tag_audit`` from its JSON-encoded string (audit is a list,
+      and ChromaDB metadata values must be primitives, so the audit list
+      is still JSON-encoded).
+    * falls back to a legacy JSON-encoded ``tags`` field for transitional
+      data written by the bzp-era encoder. Pre-dnp drawers tagged via the
+      old encoder still decode correctly.
+
+    Malformed values are silently skipped rather than raising — never
+    break a drawer fetch over tag rendering.
     """
     if not meta:
         return meta
     out = dict(meta)
-    raw_tags = out.get("tags")
-    if isinstance(raw_tags, str):
+
+    # Collect flat tag.<key> fields into a dict. Empty-string values are
+    # tombstones (cleared tags) — strip them from the surface view so
+    # callers see the same "key absent" shape they had before clearing.
+    flat_tags: dict = {}
+    for key in list(out.keys()):
+        if key.startswith(_TAG_KEY_PREFIX) and len(key) > len(_TAG_KEY_PREFIX):
+            val = out.pop(key)
+            if val == "":
+                continue
+            flat_tags[key[len(_TAG_KEY_PREFIX) :]] = val
+
+    # Legacy JSON-encoded "tags" string (pre-dnp): merge underneath flat.
+    raw_legacy = out.get("tags")
+    if isinstance(raw_legacy, str):
         try:
-            out["tags"] = json.loads(raw_tags)
+            decoded = json.loads(raw_legacy)
+            if isinstance(decoded, dict):
+                # Flat keys win; legacy fills in missing entries.
+                merged = dict(decoded)
+                merged.update(flat_tags)
+                flat_tags = merged
         except (ValueError, TypeError):
             pass
+
+    if flat_tags:
+        out["tags"] = flat_tags
+    elif "tags" in out and isinstance(out["tags"], str):
+        # Legacy string we couldn't decode — drop it so callers never
+        # see a stringly-typed "tags" field.
+        out.pop("tags", None)
+
     raw_audit = out.get("tag_audit")
     if isinstance(raw_audit, str):
         try:
@@ -851,9 +962,14 @@ def tool_tag_drawer(drawer_id: str, tag_key: str, tag_value, set_by: str = "mcp"
 
     Storage
     -------
-    ChromaDB metadata values must be primitives, so ``tags`` and
-    ``tag_audit`` are persisted as JSON-encoded strings. ``tool_get_drawer``
-    decodes them on read via ``_decode_tag_metadata``.
+    Tags are persisted as flat ``tag.<key>`` top-level metadata fields so
+    ChromaDB's native ``where`` filter can do equality / ``$in`` / ``$nin``
+    natively without JSON traversal. The audit log remains a JSON-encoded
+    string (it's a list, and ChromaDB metadata values must be primitives).
+    ``tool_get_drawer`` reconstructs the ``tags`` dict on read via
+    ``_decode_tag_metadata``. Legacy JSON-encoded ``tags`` blobs from the
+    bzp-era encoder are migrated to flat keys on the next write to the
+    affected drawer.
     """
     global _metadata_cache
 
@@ -890,19 +1006,22 @@ def tool_tag_drawer(drawer_id: str, tag_key: str, tag_value, set_by: str = "mcp"
 
         old_meta = dict(existing["metadatas"][0])
 
-        # Decode existing tag map / audit list (stored as JSON strings).
-        raw_tags = old_meta.get("tags")
-        if isinstance(raw_tags, str):
-            try:
-                tags = json.loads(raw_tags)
-                if not isinstance(tags, dict):
-                    tags = {}
-            except (ValueError, TypeError):
-                tags = {}
-        elif isinstance(raw_tags, dict):
-            tags = dict(raw_tags)
-        else:
-            tags = {}
+        # Reconstruct the existing tag map: flat tag.<key> fields take
+        # precedence; fall back to legacy JSON-encoded "tags" for drawers
+        # tagged before the dnp migration.
+        tags: dict = {}
+        for key, val in old_meta.items():
+            if key.startswith(_TAG_KEY_PREFIX) and len(key) > len(_TAG_KEY_PREFIX):
+                tags[key[len(_TAG_KEY_PREFIX) :]] = val
+        if not tags:
+            raw_tags = old_meta.get("tags")
+            if isinstance(raw_tags, str):
+                try:
+                    decoded = json.loads(raw_tags)
+                    if isinstance(decoded, dict):
+                        tags = dict(decoded)
+                except (ValueError, TypeError):
+                    pass
 
         raw_audit = old_meta.get("tag_audit")
         if isinstance(raw_audit, str):
@@ -951,9 +1070,29 @@ def tool_tag_drawer(drawer_id: str, tag_key: str, tag_value, set_by: str = "mcp"
             }
         )
 
+        # Build new metadata. ChromaDB's collection.update() MERGES the
+        # given metadata into the existing row — it does NOT remove keys
+        # that are absent from the new dict. So to "clear" a tag we must
+        # overwrite the flat tag.<key> field with a tombstone (empty
+        # string) rather than just dropping it from the dict. The read
+        # decoder (_decode_tag_metadata) treats empty-string values as
+        # "tag absent" so callers see the same shape they would for a
+        # never-tagged drawer.
         new_meta = dict(old_meta)
-        # Persist as JSON strings — ChromaDB metadata is primitives-only.
-        new_meta["tags"] = json.dumps(tags)
+        # Drop the legacy JSON "tags" blob — migrated forward to flat keys.
+        new_meta.pop("tags", None)
+        # Tombstone every flat tag.<key> currently on the row that isn't
+        # in the new tag map; emit fresh values for those that are.
+        old_flat_keys = {
+            k for k in old_meta
+            if k.startswith(_TAG_KEY_PREFIX) and len(k) > len(_TAG_KEY_PREFIX)
+        }
+        for old_key in old_flat_keys:
+            short = old_key[len(_TAG_KEY_PREFIX) :]
+            if short not in tags:
+                new_meta[old_key] = ""
+        for k, v in tags.items():
+            new_meta[f"{_TAG_KEY_PREFIX}{k}"] = v
         new_meta["tag_audit"] = json.dumps(audit)
 
         _wal_log(
@@ -1514,6 +1653,39 @@ TOOLS = {
                 "context": {
                     "type": "string",
                     "description": "Background context for the search (optional). NOT used for embedding — only for future re-ranking.",
+                },
+                "tag_filter": {
+                    "type": "object",
+                    "description": (
+                        "Restrict results by drawer tags (set via "
+                        "mempalace_tag_drawer). Keys are tag names; values "
+                        "are either a string (equality) or a ChromaDB "
+                        "operator dict ($eq, $ne, $in, $nin). Example: "
+                        '{"regression_status": "claimed"} or '
+                        '{"regression_status": {"$nin": ["claimed", "released"]}}. '
+                        "Composes AND-wise with wing/room filters."
+                    ),
+                    "additionalProperties": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "$eq": {"type": "string"},
+                                    "$ne": {"type": "string"},
+                                    "$in": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                    "$nin": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                                "additionalProperties": False,
+                            },
+                        ],
+                    },
                 },
             },
             "required": ["query"],
