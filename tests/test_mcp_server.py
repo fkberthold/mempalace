@@ -425,9 +425,9 @@ class TestWriteTools:
 
         assert result1["success"] is True
         assert result2["success"] is True
-        assert (
-            result1["drawer_id"] != result2["drawer_id"]
-        ), "Documents with shared header but different content must have distinct drawer IDs"
+        assert result1["drawer_id"] != result2["drawer_id"], (
+            "Documents with shared header but different content must have distinct drawer IDs"
+        )
 
     def test_delete_drawer(self, monkeypatch, config, palace_path, seeded_collection, kg):
         _patch_mcp_server(monkeypatch, config, kg)
@@ -563,6 +563,212 @@ class TestWriteTools:
         result = tool_update_drawer("drawer_proj_backend_aaa")
         assert result["success"] is True
         assert result.get("noop") is True
+
+
+# ── Tag Drawer ──────────────────────────────────────────────────────────
+
+
+class TestTagDrawer:
+    """tool_tag_drawer — single-valued drawer tags with append-only audit.
+
+    Used by Liza v2's substrate-paced regression to mark drawers in the
+    v1 archive (regression_status: claimed | released) without modifying
+    drawer content. Wing-agnostic.
+    """
+
+    def test_set_tag_records_value_and_audit(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_get_drawer
+
+        result = tool_tag_drawer(
+            "drawer_proj_backend_aaa",
+            "regression_status",
+            "claimed",
+            set_by="liza-v2",
+        )
+        assert result["success"] is True
+        assert result["drawer_id"] == "drawer_proj_backend_aaa"
+        assert result["tags"] == {"regression_status": "claimed"}
+
+        fetched = tool_get_drawer("drawer_proj_backend_aaa")
+        meta = fetched["metadata"]
+        assert meta.get("tags") == {"regression_status": "claimed"}
+        audit = meta.get("tag_audit")
+        assert isinstance(audit, list)
+        assert len(audit) == 1
+        entry = audit[0]
+        assert entry["key"] == "regression_status"
+        assert entry["value"] == "claimed"
+        assert entry["set_by"] == "liza-v2"
+        assert "set_at" in entry and entry["set_at"]
+
+    def test_set_same_value_idempotent_no_audit_dup(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_get_drawer
+
+        r1 = tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2"
+        )
+        r2 = tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2"
+        )
+        assert r1["success"] is True
+        assert r2["success"] is True
+        assert r2.get("noop") is True
+        assert r2["tags"] == {"regression_status": "claimed"}
+
+        fetched = tool_get_drawer("drawer_proj_backend_aaa")
+        audit = fetched["metadata"].get("tag_audit")
+        assert len(audit) == 1, "idempotent re-set must not append a new audit entry"
+
+    def test_set_different_value_replaces_and_appends_audit(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_get_drawer
+
+        tool_tag_drawer("drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2")
+        result = tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "released", set_by="liza-v2"
+        )
+        assert result["success"] is True
+        assert result["tags"] == {"regression_status": "released"}
+
+        fetched = tool_get_drawer("drawer_proj_backend_aaa")
+        audit = fetched["metadata"].get("tag_audit")
+        assert len(audit) == 2
+        assert audit[0]["value"] == "claimed"
+        assert audit[1]["value"] == "released"
+
+    def test_clear_tag_with_none_removes_key(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_get_drawer
+
+        tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "released", set_by="liza-v2"
+        )
+        result = tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", None, set_by="liza-v2"
+        )
+        assert result["success"] is True
+        assert "regression_status" not in result["tags"]
+
+        fetched = tool_get_drawer("drawer_proj_backend_aaa")
+        meta = fetched["metadata"]
+        tags = meta.get("tags") or {}
+        assert "regression_status" not in tags
+        audit = meta.get("tag_audit")
+        # Clear is itself an auditable event; value=None recorded.
+        assert len(audit) == 2
+        assert audit[1]["key"] == "regression_status"
+        assert audit[1]["value"] is None
+
+    def test_clear_missing_tag_idempotent(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_get_drawer
+
+        result = tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", None, set_by="liza-v2"
+        )
+        assert result["success"] is True
+        assert result.get("noop") is True
+
+        fetched = tool_get_drawer("drawer_proj_backend_aaa")
+        audit = fetched["metadata"].get("tag_audit") or []
+        assert audit == []
+
+    def test_drawer_not_found(self, monkeypatch, config, palace_path, seeded_collection, kg):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer
+
+        result = tool_tag_drawer(
+            "nonexistent_drawer", "regression_status", "claimed", set_by="liza-v2"
+        )
+        assert result["success"] is False
+        assert "not found" in result.get("error", "").lower()
+
+    def test_multiple_tag_keys_independent(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_get_drawer
+
+        tool_tag_drawer("drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2")
+        tool_tag_drawer("drawer_proj_backend_aaa", "review_state", "needs-review", set_by="liza-v2")
+
+        fetched = tool_get_drawer("drawer_proj_backend_aaa")
+        tags = fetched["metadata"].get("tags")
+        assert tags == {"regression_status": "claimed", "review_state": "needs-review"}
+
+    def test_invalid_tag_key_rejected(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer
+
+        # Empty key
+        r = tool_tag_drawer("drawer_proj_backend_aaa", "", "claimed", set_by="liza-v2")
+        assert r["success"] is False
+        # Path-traversal characters
+        r = tool_tag_drawer("drawer_proj_backend_aaa", "bad/key", "claimed", set_by="liza-v2")
+        assert r["success"] is False
+
+    def test_wing_agnostic(self, monkeypatch, config, palace_path, seeded_collection, kg):
+        """Works on drawers in any wing — not just 'liza'."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_get_drawer
+
+        # seeded_collection has drawers in 'project' and 'notes' wings
+        result = tool_tag_drawer(
+            "drawer_notes_planning_ddd", "review_state", "approved", set_by="liza-v2"
+        )
+        assert result["success"] is True
+
+        fetched = tool_get_drawer("drawer_notes_planning_ddd")
+        assert fetched["wing"] == "notes"
+        assert fetched["metadata"].get("tags") == {"review_state": "approved"}
+
+    def test_tag_drawer_registered_in_tools_list(self):
+        from mempalace.mcp_server import handle_request
+
+        resp = handle_request({"method": "tools/list", "id": 1, "params": {}})
+        names = {t["name"] for t in resp["result"]["tools"]}
+        assert "mempalace_tag_drawer" in names
+
+    def test_tag_drawer_tools_call_dispatch(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import handle_request
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 5,
+                "params": {
+                    "name": "mempalace_tag_drawer",
+                    "arguments": {
+                        "drawer_id": "drawer_proj_backend_aaa",
+                        "tag_key": "regression_status",
+                        "tag_value": "claimed",
+                        "set_by": "liza-v2",
+                    },
+                },
+            }
+        )
+        # Result is wrapped as MCP content; payload encoded as JSON text.
+        content = resp["result"]["content"]
+        payload = json.loads(content[0]["text"])
+        assert payload["success"] is True
+        assert payload["tags"] == {"regression_status": "claimed"}
 
 
 # ── KG Tools ────────────────────────────────────────────────────────────
