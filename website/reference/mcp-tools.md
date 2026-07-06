@@ -216,6 +216,21 @@ Update an existing drawer's content and/or metadata (wing, room). Fetches the ex
 
 ---
 
+### `mempalace_tag_drawer`
+
+Set, replace, or clear a single-valued tag on an existing drawer without modifying its content. Used to mark drawers (e.g. `regression_status: claimed | released`) out-of-band. Idempotent on same-value re-set; a different value replaces (not list-append); `tag_value=null` clears. Every mutation appends to the drawer's `tag_audit` log. Wing-agnostic.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `drawer_id` | string | **Yes** | ID of the drawer to tag |
+| `tag_key` | string | **Yes** | Tag name (e.g. `regression_status`) |
+| `tag_value` | string \| null | **Yes** | New value, or `null` to clear the tag |
+| `set_by` | string | No | Actor recording this tag write (default: `mcp`) |
+
+**Returns:** `{ success, drawer_id, tags }`
+
+---
+
 ## Knowledge Graph Tools
 
 ### `mempalace_kg_query`
