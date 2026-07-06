@@ -16,6 +16,7 @@ Tools (write):
   mempalace_add_drawer      — file verbatim content into a wing/room
   mempalace_delete_drawer   — remove a drawer by ID
   mempalace_delete_by_source — bulk-remove all drawers mined from one source_file
+  mempalace_tag_drawer      — set/replace/clear a single-valued tag on a drawer (audited)
 
 Tools (maintenance):
   mempalace_reconnect       — force cache invalidation and reconnect after external writes
@@ -2362,8 +2363,35 @@ def _logical_drawer_record(col, drawer_id: str):
     return _logical_chunk_group(col, drawer_id)
 
 
+def _decode_tag_metadata(meta: dict) -> dict:
+    """Return a copy of ``meta`` with ``tags`` / ``tag_audit`` decoded from JSON.
+
+    ChromaDB metadata values are restricted to primitives, so structured
+    drawer tags (set by ``tool_tag_drawer``) are stored as JSON-encoded
+    strings. This helper restores the native dict / list shape for callers
+    that read drawers back. Missing or malformed values are simply omitted
+    rather than raising — never break a drawer fetch over tag rendering.
+    """
+    if not meta:
+        return meta
+    out = dict(meta)
+    raw_tags = out.get("tags")
+    if isinstance(raw_tags, str):
+        try:
+            out["tags"] = json.loads(raw_tags)
+        except (ValueError, TypeError):
+            pass
+    raw_audit = out.get("tag_audit")
+    if isinstance(raw_audit, str):
+        try:
+            out["tag_audit"] = json.loads(raw_audit)
+        except (ValueError, TypeError):
+            pass
+    return out
+
+
 def _drawer_payload(record):
-    safe_meta = _response_safe_meta(record["metadata"])
+    safe_meta = _decode_tag_metadata(_response_safe_meta(record["metadata"]))
 
     payload = {
         "drawer_id": record["drawer_id"],
@@ -3274,6 +3302,155 @@ def tool_update_drawer(drawer_id: str, content: str = None, wing: str = None, ro
             "drawer_id": drawer_id,
             "wing": new_meta.get("wing", ""),
             "room": new_meta.get("room", ""),
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+def tool_tag_drawer(drawer_id: str, tag_key: str, tag_value, set_by: str = "mcp"):
+    """Set, replace, or clear a single-valued tag on an existing drawer.
+
+    Useful for agent-driven workflows that need to mark drawers with a
+    lifecycle status (e.g. ``regression_status: claimed | released``, or a
+    ``review_state``) without touching drawer content. Wing-agnostic —
+    works on any wing's drawer.
+
+    Semantics
+    ---------
+    * ``tag_value`` is a string → set or replace the value for ``tag_key``.
+    * ``tag_value`` is ``None`` → clear ``tag_key`` (idempotent if absent).
+    * Setting the same value that is already stored is a no-op success.
+    * Different value replaces (not list-append).
+    * Every set / replace / clear that actually mutates state appends an
+      entry to the drawer's ``tag_audit`` list:
+      ``{"key": ..., "value": ..., "set_by": ..., "set_at": ...}``.
+
+    Storage
+    -------
+    ChromaDB metadata values must be primitives, so ``tags`` and
+    ``tag_audit`` are persisted as JSON-encoded strings. ``tool_get_drawer``
+    decodes them on read via ``_decode_tag_metadata``.
+    """
+    global _metadata_cache
+
+    # Validate tag_key with the same rules used for wing/room names — keeps
+    # tag keys filesystem- and search-safe and forbids path-traversal junk.
+    try:
+        tag_key = sanitize_name(tag_key, "tag_key")
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+
+    # tag_value: None (clear) or a non-empty string. Reject other types so
+    # callers get a clear error instead of silently coercing.
+    if tag_value is not None:
+        if not isinstance(tag_value, str):
+            return {"success": False, "error": "tag_value must be a string or None"}
+        try:
+            tag_value = sanitize_kg_value(tag_value, "tag_value")
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
+
+    # set_by is informational; we still want it to be a sane short string.
+    try:
+        set_by = sanitize_kg_value(set_by or "mcp", "set_by")
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+
+    col = _get_collection()
+    if not col:
+        return _no_palace()
+    try:
+        existing = col.get(ids=[drawer_id], include=["documents", "metadatas"])
+        if not existing["ids"]:
+            return {"success": False, "error": f"Drawer not found: {drawer_id}"}
+
+        old_meta = dict(existing["metadatas"][0])
+
+        # Decode existing tag map / audit list (stored as JSON strings).
+        raw_tags = old_meta.get("tags")
+        if isinstance(raw_tags, str):
+            try:
+                tags = json.loads(raw_tags)
+                if not isinstance(tags, dict):
+                    tags = {}
+            except (ValueError, TypeError):
+                tags = {}
+        elif isinstance(raw_tags, dict):
+            tags = dict(raw_tags)
+        else:
+            tags = {}
+
+        raw_audit = old_meta.get("tag_audit")
+        if isinstance(raw_audit, str):
+            try:
+                audit = json.loads(raw_audit)
+                if not isinstance(audit, list):
+                    audit = []
+            except (ValueError, TypeError):
+                audit = []
+        elif isinstance(raw_audit, list):
+            audit = list(raw_audit)
+        else:
+            audit = []
+
+        sentinel = object()
+        current = tags.get(tag_key, sentinel)
+
+        # No-op cases: same value already set, or clearing an absent key.
+        if tag_value is None and current is sentinel:
+            return {
+                "success": True,
+                "drawer_id": drawer_id,
+                "tags": tags,
+                "noop": True,
+            }
+        if tag_value is not None and current == tag_value:
+            return {
+                "success": True,
+                "drawer_id": drawer_id,
+                "tags": tags,
+                "noop": True,
+            }
+
+        # Mutate.
+        if tag_value is None:
+            tags.pop(tag_key, None)
+        else:
+            tags[tag_key] = tag_value
+
+        audit.append(
+            {
+                "key": tag_key,
+                "value": tag_value,
+                "set_by": set_by,
+                "set_at": datetime.now().isoformat(),
+            }
+        )
+
+        new_meta = dict(old_meta)
+        # Persist as JSON strings — ChromaDB metadata is primitives-only.
+        new_meta["tags"] = json.dumps(tags)
+        new_meta["tag_audit"] = json.dumps(audit)
+
+        _wal_log(
+            "tag_drawer",
+            {
+                "drawer_id": drawer_id,
+                "tag_key": tag_key,
+                "tag_value": tag_value,
+                "set_by": set_by,
+                "cleared": tag_value is None,
+            },
+        )
+
+        col.update(ids=[drawer_id], metadatas=[new_meta])
+        _metadata_cache = None
+
+        logger.info(f"Tagged drawer: {drawer_id} {tag_key}={tag_value!r} by {set_by}")
+        return {
+            "success": True,
+            "drawer_id": drawer_id,
+            "tags": tags,
         }
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -4504,6 +4681,41 @@ TOOLS = {
             "required": ["drawer_id"],
         },
         "handler": tool_update_drawer,
+    },
+    "mempalace_tag_drawer": {
+        "description": (
+            "Set, replace, or clear a single-valued tag on an existing drawer. "
+            "Used to mark drawers (e.g. regression_status: claimed | released) "
+            "without modifying drawer content. Idempotent on same-value re-set; "
+            "different value replaces (not list-append). tag_value=None clears. "
+            "Every mutation appends to tag_audit. Wing-agnostic."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "drawer_id": {
+                    "type": "string",
+                    "description": "ID of the drawer to tag",
+                },
+                "tag_key": {
+                    "type": "string",
+                    "description": "Tag name (e.g. regression_status)",
+                },
+                "tag_value": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "New value for the tag, or null to clear it. "
+                        "Setting the same value again is a no-op success."
+                    ),
+                },
+                "set_by": {
+                    "type": "string",
+                    "description": "Actor recording this tag write (default: mcp)",
+                },
+            },
+            "required": ["drawer_id", "tag_key", "tag_value"],
+        },
+        "handler": tool_tag_drawer,
     },
     "mempalace_diary_write": {
         "description": "Write to your personal agent diary in AAAK format. Your observations, thoughts, what you worked on, what matters. Each agent has their own diary with full history. Write in AAAK for compression — e.g. 'SESSION:2026-04-04|built.palace.graph+diary.tools|ALC.req:agent.diaries.in.aaak|★★★'. Use entity codes from the AAAK spec.",
