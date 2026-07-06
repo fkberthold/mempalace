@@ -56,6 +56,7 @@ Semantic search. Returns verbatim drawer content with similarity scores.
 | `limit` | integer | No | Max results (default: 5) |
 | `wing` | string | No | Filter by wing |
 | `room` | string | No | Filter by room |
+| `tag_filter` | object | No | Restrict by drawer tags (set via `mempalace_tag_drawer`). Keys are tag names; values are a string (equality) or an operator dict (`$eq`, `$ne`, `$in`, `$nin`). E.g. `{"regression_status": {"$nin": ["claimed", "released"]}}`. AND-composes with wing/room. |
 
 **Returns:** `{ query, filters, results: [{ text, wing, room, source_file, similarity }] }`
 

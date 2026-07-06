@@ -4795,3 +4795,194 @@ class TestTagDrawer:
         payload = json.loads(content[0]["text"])
         assert payload["success"] is True
         assert payload["tags"] == {"regression_status": "claimed"}
+
+
+# ── Search Tag Filter ───────────────────────────────────────────────────
+
+
+class TestSearchTagFilter:
+    """tool_search ``tag_filter`` parameter — restrict results by drawer tags.
+
+    Used by liza_base /regress and v2-Liza's wing-aware recall to find
+    drawers WHERE ``regression_status = 'claimed'`` or
+    ``regression_status NOT IN ['claimed', 'released']``. Backed by flat
+    ``tag.<key>`` metadata fields written by ``tool_tag_drawer`` so
+    ChromaDB's native ``where`` filter can do the work — no client-side
+    over-fetch.
+    """
+
+    def test_equality_filter_returns_only_tagged(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_search
+
+        tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2"
+        )
+
+        result = tool_search(
+            query="authentication",
+            tag_filter={"regression_status": "claimed"},
+        )
+        ids = [r.get("source_file") for r in result["results"]]
+        assert "auth.py" in ids, "tagged drawer must be returned"
+        # Other backend drawers must NOT match — they have no regression_status tag.
+        assert "db.py" not in ids
+        assert "App.tsx" not in ids
+        assert "sprint.md" not in ids
+
+    def test_nin_filter_excludes_listed_values(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_search
+
+        # Two backend drawers, distinct regression_status values.
+        tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2"
+        )
+        tool_tag_drawer(
+            "drawer_proj_backend_bbb", "regression_status", "open", set_by="liza-v2"
+        )
+
+        result = tool_search(
+            query="database authentication",
+            tag_filter={"regression_status": {"$nin": ["claimed", "released"]}},
+        )
+        sources = [r.get("source_file") for r in result["results"]]
+        assert "db.py" in sources, "drawer with regression_status=open must match $nin"
+        assert "auth.py" not in sources, "claimed drawer must be excluded"
+
+    def test_composes_with_wing_filter(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_search
+
+        # Tag a project drawer and a notes drawer with the same key.
+        tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2"
+        )
+        tool_tag_drawer(
+            "drawer_notes_planning_ddd", "regression_status", "claimed", set_by="liza-v2"
+        )
+
+        result = tool_search(
+            query="anything",
+            wing="notes",
+            tag_filter={"regression_status": "claimed"},
+        )
+        wings = {r["wing"] for r in result["results"]}
+        assert wings == {"notes"} or wings == set(), (
+            "wing+tag filter must AND-compose; only notes-wing tagged drawers"
+        )
+
+    def test_drawer_without_tag_excluded(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        """Drawers that never received the tag must be excluded by equality filter."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_search
+
+        result = tool_search(
+            query="authentication database",
+            tag_filter={"regression_status": "claimed"},
+        )
+        # Nobody has regression_status set; result must be empty.
+        assert result["results"] == []
+
+    def test_cleared_tag_treated_as_absent(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        """A drawer that had a tag set then cleared must NOT match equality filter."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_search
+
+        tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2"
+        )
+        tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", None, set_by="liza-v2"
+        )
+
+        result = tool_search(
+            query="authentication",
+            tag_filter={"regression_status": "claimed"},
+        )
+        sources = [r.get("source_file") for r in result["results"]]
+        assert "auth.py" not in sources, "cleared tag must not match equality filter"
+
+    def test_no_tag_filter_unchanged(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        """Backward compat: omitting tag_filter behaves identically to today."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_search
+
+        baseline = tool_search(query="authentication")
+        with_none = tool_search(query="authentication", tag_filter=None)
+        # Same number of results; same top hit.
+        assert len(baseline["results"]) == len(with_none["results"])
+        if baseline["results"]:
+            assert baseline["results"][0]["source_file"] == with_none["results"][0]["source_file"]
+
+    def test_search_tag_filter_in_tools_list_schema(self):
+        from mempalace.mcp_server import handle_request
+
+        resp = handle_request({"method": "tools/list", "id": 1, "params": {}})
+        tools = {t["name"]: t for t in resp["result"]["tools"]}
+        assert "mempalace_search" in tools
+        props = tools["mempalace_search"]["inputSchema"]["properties"]
+        assert "tag_filter" in props, "mempalace_search must advertise tag_filter param"
+
+    def test_search_tag_filter_via_handle_request(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, handle_request
+
+        tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2"
+        )
+
+        resp = handle_request(
+            {
+                "method": "tools/call",
+                "id": 7,
+                "params": {
+                    "name": "mempalace_search",
+                    "arguments": {
+                        "query": "authentication",
+                        "tag_filter": {"regression_status": "claimed"},
+                    },
+                },
+            }
+        )
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        sources = [r.get("source_file") for r in payload["results"]]
+        assert "auth.py" in sources
+
+    def test_get_drawer_after_tag_returns_tags_dict(
+        self, monkeypatch, config, palace_path, seeded_collection, kg
+    ):
+        """Bzp's contract preserved: tool_get_drawer returns a 'tags' dict."""
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace.mcp_server import tool_tag_drawer, tool_get_drawer
+
+        tool_tag_drawer(
+            "drawer_proj_backend_aaa", "regression_status", "claimed", set_by="liza-v2"
+        )
+        tool_tag_drawer(
+            "drawer_proj_backend_aaa", "review_state", "approved", set_by="liza-v2"
+        )
+
+        fetched = tool_get_drawer("drawer_proj_backend_aaa")
+        assert fetched["metadata"]["tags"] == {
+            "regression_status": "claimed",
+            "review_state": "approved",
+        }
+        # And the flat keys must NOT leak in the surface metadata view (they
+        # are internal storage; bzp's API speaks 'tags' as a dict).
+        assert "tag.regression_status" not in fetched["metadata"]
+        assert "tag.review_state" not in fetched["metadata"]

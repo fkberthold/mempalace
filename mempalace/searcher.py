@@ -226,11 +226,52 @@ def _hybrid_rank(
     return results
 
 
-def build_where_filter(wing: str = None, room: str = None, source_file: str = None) -> dict:
-    """Build a ChromaDB where filter from optional wing/room/source_file.
+_TAG_KEY_PREFIX = "tag."
+
+
+def _build_tag_conditions(tag_filter: dict) -> list:
+    """Translate a ``tag_filter`` dict into ChromaDB where-condition fragments.
+
+    Tags are stored as flat ``tag.<key>`` metadata fields (see
+    ``_decode_tag_metadata`` in mcp_server.py — the dnp migration of the
+    tag primitive) so we can express equality / ``$in`` / ``$nin`` natively
+    without JSON traversal.
+
+    Accepted shapes:
+      * ``{"key": "value"}``                    → equality
+      * ``{"key": {"$eq": "value"}}``           → equality (explicit)
+      * ``{"key": {"$ne": "value"}}``           → not-equal
+      * ``{"key": {"$in":  ["a", "b"]}}``       → value in set
+      * ``{"key": {"$nin": ["a", "b"]}}``       → value not in set
+
+    Returns one condition fragment per key — caller AND-composes with
+    wing/room conditions.
+    """
+    conditions: list = []
+    if not tag_filter:
+        return conditions
+    for key, spec in tag_filter.items():
+        flat = f"{_TAG_KEY_PREFIX}{key}"
+        if isinstance(spec, dict):
+            # Pass the operator dict through unchanged; ChromaDB validates
+            # the supported set ($eq, $ne, $in, $nin, …).
+            conditions.append({flat: spec})
+        else:
+            conditions.append({flat: spec})
+    return conditions
+
+
+def build_where_filter(
+    wing: str = None,
+    room: str = None,
+    source_file: str = None,
+    tag_filter: dict = None,
+) -> dict:
+    """Build a ChromaDB where filter from optional wing/room/source_file/tag.
 
     ChromaDB needs a ``$and`` only when ≥2 clauses are present; a single
     clause is returned bare and zero clauses yield an empty filter (#1815).
+    Tag conditions AND-compose with wing/room/source_file.
     """
     clauses = []
     if wing:
@@ -239,6 +280,7 @@ def build_where_filter(wing: str = None, room: str = None, source_file: str = No
         clauses.append({"room": room})
     if source_file:
         clauses.append({"source_file": source_file})
+    clauses.extend(_build_tag_conditions(tag_filter))
     if not clauses:
         return {}
     if len(clauses) == 1:
@@ -1044,6 +1086,7 @@ def search_memories(
     vector_disabled: bool = False,
     candidate_strategy: str = "vector",
     collection_name: str = None,
+    tag_filter: dict = None,
 ) -> dict:
     """Programmatic search — returns a dict instead of printing.
 
@@ -1056,6 +1099,11 @@ def search_memories(
         room: Optional room filter.
         source_file: Optional exact source_file filter. Matches the full
             stored source_file value verbatim (#1815).
+        tag_filter: Optional drawer-tag filter, e.g.
+            ``{"regression_status": "claimed"}`` for equality or
+            ``{"regression_status": {"$nin": ["claimed", "released"]}}``
+            for negative-set match. Composes AND-wise with wing/room/source_file.
+            See ``build_where_filter`` for the full operator set.
         n_results: Max results to return.
         max_distance: Max cosine distance threshold. The palace collection uses
             cosine distance (hnsw:space=cosine) — 0 = identical, 2 = opposite.
@@ -1103,7 +1151,7 @@ def search_memories(
         return open_error
 
     metric = _metric_for_collection(drawers_col)
-    where = build_where_filter(wing, room, source_file)
+    where = build_where_filter(wing, room, source_file, tag_filter=tag_filter)
 
     # Hybrid retrieval: always query drawers directly (the floor), then use
     # closet hits to boost rankings. Closets are a ranking SIGNAL, never a
